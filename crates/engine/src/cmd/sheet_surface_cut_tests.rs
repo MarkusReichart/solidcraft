@@ -73,6 +73,30 @@ fn a_hole_drilled_through_a_folded_sheet_is_a_cut_out_of_its_flat() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// A cut in the flat that runs from the base across the wall's bend and takes that end of the
+/// bend away leaves new free edges on the base. Folded again, an edge flange takes one of them,
+/// as it takes the edge of a cut that stops short of the bend (#25042).
+#[test]
+fn an_edge_flange_takes_an_edge_that_a_flat_cut_across_a_bend_leaves() {
+    let mut s = session();
+    rule(&mut s, "AL2", T, 0.44, 2.0, T);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "name": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 100, T]], "height": 30, "position": "inside"}));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [150, 80, -1], "length": 51, "width": 80, "height": 4, "operation": "cut"}));
+    run(&mut s, "sheet.refold", json!({}));
+    // The edge from (150, 80) to (200, 80), on the base's top face.
+    run(&mut s, "sheet.flange", json!({"edges": [[175, 80, T]], "height": 15, "position": "inside"}));
+    let bends = flat(&mut s)["bends"].as_array().cloned().unwrap_or_default();
+    // The wall's bend, which the cut left 150 long, and the new flange's bend along the 50 long edge.
+    let mut lengths: Vec<f64> = bends.iter().filter_map(|b| b["length"].as_f64()).collect();
+    lengths.sort_by(f64::total_cmp);
+    assert!(lengths.len() == 2 && (lengths[0] - 50.0).abs() < 1e-9 && (lengths[1] - 150.0).abs() < 1e-9, "{bends:?}");
+}
+
 /// A vertical base carries a web with two parallel flanges bent down from it. A triangle below
 /// the bends clips the free corner of each flange in one Through All cut.
 #[test]
