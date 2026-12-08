@@ -28,3 +28,4 @@ pub use profile::Region2;
 pub use profile::Seg2;
 pub use vec::Vec2;
 pub use vec::Vec3;
+// gate probe: results comparison (not for merge)
