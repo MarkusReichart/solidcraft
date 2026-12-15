@@ -115,6 +115,10 @@ const CLOSE_ABSOLUTE: f64 = 1.0e-13;
 const CORRESPONDENCE_POINTS: usize = 257;
 /// Pieces the bisection starts from.
 const FIRST_PIECES: usize = 32;
+/// How far above the largest end value a bisection stopped early ([`bisect_worst_first`])
+/// stops tightening its bound, as a fraction of that value: the gap's largest value is at
+/// least the largest end value, so the bound is then at most this much above it (#17740).
+const EARLY_NEAR: f64 = 0.25;
 /// The most pieces the identity-correspondence fast path in [`bound_trim_pair`] may spend
 /// before falling back to [`reparametrisation`]: two full halvings of [`FIRST_PIECES`]
 /// (`32 + 64 + 128 = 224`) fit within `256`.
@@ -249,6 +253,7 @@ fn trim_bound_key(
     any_within_enough: bool,
     leap: bool,
     evaluation: PairEvaluation,
+    most: usize,
 ) -> Option<crate::geom::content::ContentId> {
     if pair.net.ends.apex.is_some() {
         return None;
@@ -270,6 +275,12 @@ fn trim_bound_key(
     if digests.is_some() {
         header += 6;
     }
+    // (a bisection stopped short of [`MAX_PIECES`] keeps a bound of its own: its piece count
+    // is a word of the key, and the keys of the whole bisection stay as they were)
+    let early = most < MAX_PIECES;
+    if early {
+        header += 1;
+    }
     let cap = floats.checked_add(header)?;
     let mut bits = Vec::new();
     bits.try_reserve_exact(cap).ok()?;
@@ -281,7 +292,8 @@ fn trim_bound_key(
         | (u64::from(any_within_enough) << 5)
         | (u64::from(correspondence == Correspondence::SameParameter) << 6)
         | (eval_flags << 7)
-        | (u64::from(leap) << 12);
+        | (u64::from(leap) << 12)
+        | (u64::from(early) << 13);
     bits.extend([
         r0.to_bits(),
         r1.to_bits(),
@@ -295,6 +307,9 @@ fn trim_bound_key(
     ]);
     if let Some(off) = pair.net.offset {
         bits.extend([off.lo.to_bits(), off.hi.to_bits()]);
+    }
+    if early {
+        bits.push(u64::try_from(most).ok()?);
     }
     if let Some(ids) = digests {
         for id in ids {
@@ -2598,6 +2613,167 @@ fn bisect_core_with(
     }
     let outcome = if worst.is_finite() {
         BisectOutcome::Proved(worst)
+    } else {
+        BisectOutcome::Unproved
+    };
+    Ok((outcome, evaluated))
+}
+
+/// An open piece of [`bisect_worst_first`]: its ends, depth and slack (its halves' parent
+/// slack), ordered by its bound, the largest first, and among equal bounds the one that
+/// starts first.
+struct OpenPiece {
+    bound: f64,
+    a: f64,
+    b: f64,
+    depth: u32,
+    slack: f64,
+}
+
+impl Ord for OpenPiece {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.bound
+            .total_cmp(&other.bound)
+            .then_with(|| other.a.total_cmp(&self.a))
+    }
+}
+
+impl PartialOrd for OpenPiece {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for OpenPiece {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == core::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for OpenPiece {}
+
+/// Not upstream (#17740): [`bisect_core`] for a caller that takes a looser proved bound over
+/// the time a bisection near `enough` takes, stopped once it has made `most` pieces. Each
+/// piece is bounded and closes as there (its bound at most `enough`, its second term within
+/// `relative` of its end values or `floor`, or a piece too small to cut); of the pieces
+/// still open, the one with the largest bound is cut next, so at every step the largest
+/// bound of the pieces made, open or closed, is the best bound those pieces prove. The
+/// bisection stops when no piece is open, when the largest open bound is at most the largest
+/// closed one (cutting cannot take the bound below that), or when the next cut would pass
+/// `most`; the bound is then that largest bound. Each piece's bound is its end values plus
+/// its second term, a bound on the gap over the piece ([`PieceBound`]), so the largest over
+/// pieces that cover the range is a bound on the gap, at least the whole bisection's and
+/// equal to it where every piece closes within `most`. A piece with no bound is cut at once,
+/// up to [`MAX_PIECES`] (the stop gives up tightness, never the enclosure); an end value or a
+/// bound above `over` is [`BisectOutcome::ExceedsOver`], as there. Returns the outcome
+/// together with the number of pieces evaluated.
+///
+/// # Errors
+///
+/// Those of `piece` that are unported or cancelled.
+#[allow(clippy::too_many_arguments)]
+fn bisect_worst_first(
+    [lo, hi]: [f64; 2],
+    first_pieces: usize,
+    corners: &[f64],
+    relative: f64,
+    floor: f64,
+    [enough, over]: [f64; 2],
+    near: f64,
+    most: usize,
+    mut piece: impl FnMut(f64, f64) -> Result<Option<PieceBound>>,
+) -> Result<(BisectOutcome, u64)> {
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) || first_pieces == 0 {
+        return Ok((BisectOutcome::Unproved, 0));
+    }
+    let f = |j: usize| {
+        if j == first_pieces {
+            hi
+        } else {
+            lo + (hi - lo) * (j as f64) / (first_pieces as f64)
+        }
+    };
+    // (the pieces made and not yet bounded, each with its parent's slack, infinite for a
+    // first piece)
+    let mut todo: Vec<(f64, f64, u32, f64)> = Vec::new();
+    for i in 0..first_pieces {
+        let (mut a, b) = (f(i), f(i + 1));
+        let start = a;
+        for &x in corners.iter().filter(|&&x| start < x && x < b) {
+            todo.push((a, x, 0, f64::INFINITY));
+            a = x;
+        }
+        todo.push((a, b, 0, f64::INFINITY));
+    }
+    todo.reverse();
+    let mut made = todo.len();
+    let mut evaluated = 0_u64;
+    let mut worst = 0.0_f64;
+    // (the largest end value evaluated: the gap at a parameter, so the gap's largest value
+    // is at least it, to the rounding of its enclosure)
+    let mut seen = 0.0_f64;
+    let mut open = std::collections::BinaryHeap::new();
+    loop {
+        while let Some((a, b, depth, parent)) = todo.pop() {
+            evaluated = evaluated.saturating_add(1);
+            let mid = 0.5 * (a + b);
+            let bottom = depth >= MAX_DEPTH || !(a < mid && mid < b);
+            match piece(a, b) {
+                Ok(Some(p)) => {
+                    if p.ends > over {
+                        return Ok((BisectOutcome::ExceedsOver, evaluated));
+                    }
+                    seen = seen.max(p.ends);
+                    let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
+                    if bottom || bound <= enough || p.closes(parent, relative, floor) {
+                        if bound > over {
+                            return Ok((BisectOutcome::ExceedsOver, evaluated));
+                        }
+                        worst = worst.max(bound);
+                    } else {
+                        open.push(OpenPiece {
+                            bound,
+                            a,
+                            b,
+                            depth,
+                            slack: p.slack,
+                        });
+                    }
+                }
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // (a piece with no bound is cut until its halves have one: [`bisect_core`])
+                Ok(None) | Err(_) => {
+                    if bottom || made + 2 > MAX_PIECES {
+                        return Ok((BisectOutcome::Unproved, evaluated));
+                    }
+                    made += 2;
+                    todo.push((mid, b, depth + 1, f64::INFINITY));
+                    todo.push((a, mid, depth + 1, f64::INFINITY));
+                }
+            }
+        }
+        // (near the gap's largest value the bound stops: within `near` of the largest end
+        // value, it is within that of the gap's largest value)
+        let near_seen = (1.0 + near) * seen;
+        let next = match open.peek() {
+            Some(top) if top.bound > worst && top.bound > near_seen && made + 2 <= most => {
+                open.pop()
+            }
+            _ => None,
+        };
+        let Some(top) = next else {
+            break;
+        };
+        made += 2;
+        let mid = 0.5 * (top.a + top.b);
+        todo.push((mid, top.b, top.depth + 1, top.slack));
+        todo.push((top.a, mid, top.depth + 1, top.slack));
+    }
+    let bound = open.peek().map_or(worst, |top| worst.max(top.bound));
+    let outcome = if bound > over {
+        BisectOutcome::ExceedsOver
+    } else if bound.is_finite() {
+        BisectOutcome::Proved(bound)
     } else {
         BisectOutcome::Unproved
     };
@@ -7343,6 +7519,7 @@ impl MovedTrimPair {
             false,
             true,
             &self.before,
+            MAX_PIECES,
         )
     }
 
@@ -7376,6 +7553,7 @@ impl MovedTrimPair {
             false,
             true,
             &self.after,
+            MAX_PIECES,
         )
     }
 }
@@ -7563,6 +7741,7 @@ pub fn trim_image_gap_bound_within(
         Correspondence::Fitted,
         false,
         false,
+        MAX_PIECES,
     )
 }
 
@@ -7599,6 +7778,7 @@ pub(crate) fn trim_image_gap_bound_within_any(
         Correspondence::Fitted,
         enough.is_finite() && enough > 0.0,
         leap,
+        MAX_PIECES,
     )
 }
 
@@ -7650,6 +7830,55 @@ pub fn trim_same_parameter_gap_bound_within(
         Correspondence::SameParameter,
         false,
         false,
+        MAX_PIECES,
+    )
+}
+
+/// [`trim_same_parameter_gap_bound_within`] with no `budget`, whose bisection stops once it
+/// has made `pieces` pieces and returns the best bound the pieces made prove (#17740): it
+/// starts from at most `pieces` first pieces, cut at the corners of the curve and the trim,
+/// and cuts the open piece with the largest bound first ([`bisect_worst_first`]), so the bound
+/// is the largest of the pieces' bounds, each its end values plus its second term. It is a
+/// proved bound on the gap, as the whole bisection's is, and stops sooner within
+/// [`EARLY_NEAR`] of the largest end value; a pair with no corners whose first pieces all
+/// close gets the whole bisection's bound. Where the pair moved
+/// onto the grid ([`TrimPair::on_grid`]) has a proved bound, that bound is taken as it is;
+/// the bisection on the pair moved near the origin ([`recentred_retry`]) stops at `pieces`
+/// as well, where it runs. A piece with no bound is still cut up to [`MAX_PIECES`] (the stop
+/// gives up tightness, never the enclosure), and the structured bounds are tried first as
+/// there. For a caller that takes a looser proved bound over the time a bisection near
+/// `enough` takes to decide (an importer raising an edge's tolerance to cover its pcurve gap:
+/// a gap just under `enough` cut every piece until its second term was under the margin left,
+/// thousands of pieces for each arc of a turned part). `pieces` past [`MAX_PIECES`] is
+/// [`MAX_PIECES`].
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+#[allow(clippy::too_many_arguments)]
+pub fn trim_same_parameter_gap_bound_early(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Curve,
+    range: [f64; 2],
+    floor: f64,
+    [enough, over]: [f64; 2],
+    pieces: usize,
+) -> Result<Option<f64>> {
+    trim_gap_bound_with(
+        k,
+        surface,
+        curve,
+        uv,
+        range,
+        floor,
+        [enough, over],
+        None,
+        Correspondence::SameParameter,
+        false,
+        false,
+        pieces.min(MAX_PIECES),
     )
 }
 
@@ -7700,6 +7929,7 @@ pub(crate) fn trim_image_gap_bound_for_move(
         false,
         true,
         &pair,
+        MAX_PIECES,
     )?;
     Ok(match outcome {
         TrimBoundOutcome::Proved(bound) => Some(bound),
@@ -7723,6 +7953,7 @@ fn trim_gap_bound_with(
     correspondence: Correspondence,
     any_within_enough: bool,
     leap: bool,
+    most: usize,
 ) -> Result<Option<f64>> {
     let fitted = correspondence == Correspondence::Fitted;
     if !(floor.is_finite() && floor >= 0.0) {
@@ -7746,6 +7977,7 @@ fn trim_gap_bound_with(
         leap,
         false,
         &pair,
+        most,
     )?;
     let bound = match outcome {
         TrimBoundOutcome::Proved(bound) => Some(bound),
@@ -7783,6 +8015,7 @@ fn bound_trim_pair(
     leap: bool,
     count_move_pieces: bool,
     pair: &TrimPair,
+    most: usize,
 ) -> Result<TrimBoundOutcome> {
     let fitted = correspondence == Correspondence::Fitted;
     let cn = &pair.cn;
@@ -7834,6 +8067,7 @@ fn bound_trim_pair(
                 any_within_enough,
                 leap,
                 evaluation,
+                most,
             )
         })
     } else {
@@ -7930,9 +8164,13 @@ fn bound_trim_pair(
                 leap,
                 count_move_pieces,
                 &moved,
+                most,
             )?;
             if let TrimBoundOutcome::Proved(bound) = outcome {
-                if bound <= enough && bound <= over {
+                // (a bisection stopped early takes the moved pair's bound as it is: it is a
+                // bound all the same, and a second bisection would double the time the stop
+                // saves)
+                if (bound <= enough || most < MAX_PIECES) && bound <= over {
                     return finish(memo_key, outcome);
                 }
             }
@@ -8152,7 +8390,33 @@ fn bound_trim_pair(
             })
         };
         let mut ahead = Ahead::new(k, &beside_piece, &prime);
-        let bisect_result = {
+        let bisect_result = if most < MAX_PIECES {
+            // (stopped early, the first pieces are at most `most`, and they are cut at the
+            // corners of either side as well: a piece across a corner has only a first-order
+            // term, which halving shrinks slowly ([`piece_reparametrised`]). A corner's
+            // parameter is the curve's where the correspondence is the identity)
+            let mut corners: Vec<f64> = cuts.to_vec();
+            if is_identity(psi) {
+                corners.extend(curve_kinks.iter().chain(&trim_kinks).copied());
+                corners.retain(|&x| r0 < x && x < r1);
+                corners.sort_by(f64::total_cmp);
+                corners.dedup();
+            }
+            bisect_worst_first(
+                range,
+                FIRST_PIECES.min(most).max(1),
+                &corners,
+                CLOSE_RELATIVE,
+                floor,
+                [enough_gap, over_limit],
+                EARLY_NEAR,
+                most,
+                |a, b| {
+                    k.check_cancelled(OP)?;
+                    piece_reparametrised_within(&sides, net, a, b, centre, enough_gap, end)
+                },
+            )
+        } else {
             let mut look = polled_end(k, end);
             bisect_core_with(
                 range,
@@ -10552,6 +10816,92 @@ mod tests {
                 "{same:e} against {lift:e}"
             );
         }
+    }
+
+    /// #17740: [`trim_same_parameter_gap_bound_early`] stops at its piece count and returns
+    /// the best bound its pieces prove. On the box's top plane, a quartic Bezier from `a` to
+    /// `b` whose control points' shadows are evenly spaced along the trim from `a` to `b`, and
+    /// only the middle one lifted, by `lift`: the curve's shadow at `s` is the trim's image at
+    /// `s`, so the gap at equal parameters is the lift alone, `6 s^2 (1 - s)^2 lift`, largest
+    /// at `s = 1/2` (`3/8 lift`, a first piece's end), its second derivative
+    /// `12 lift (1 - 6 s + 6 s^2)`, at most `12 lift` in size. The whole bisection closes a
+    /// piece within a thousandth of its end values (the bound is within twice that of the
+    /// gap); the two first pieces at the peak, `h = 1/32`, have a second term of about
+    /// `h^2 / 8 * 6 lift`, twice that fraction of `3/8 lift`, so it cuts past the 32 first
+    /// pieces. Stopped at those 32, the bisection evaluates them and cuts none, and the
+    /// bound is the largest of their bounds: still at least the gap and the whole bisection's
+    /// bound, and at most the peak plus `h^2 / 8 * 12 lift` (the largest second derivative
+    /// anywhere, twice the peak's, room for the enclosure). The pair lies farther from the origin than its
+    /// size (the plane at `z = 3`), so a second bisection runs on the pair moved near the
+    /// origin ([`recentred_retry`]), stopped at the same count: at most twice the first pieces
+    /// in all. With room for every piece the whole bisection makes, it stops there all the
+    /// same: the first pieces' largest bound is within `h^2 / 8 * 12 lift`, 0.4 % of the peak,
+    /// of their largest end value, the peak, and so within [`EARLY_NEAR`] of it. A pair that
+    /// closes within the count (a lift growing straight along the trim: no
+    /// second derivative, every first piece closes) gets the whole bisection's bound, bit for
+    /// bit: the same pieces, cut in another order.
+    #[test]
+    fn a_gap_proof_stopped_early_takes_the_bound_its_pieces_prove() {
+        let t = Top::new();
+        let lift = 2.0e-4;
+        let (a, b) = ([0.2, 0.3], [0.8, 0.35]);
+        let along = |f: f64| [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])];
+        let trim = Top::curve(&[t.uv(a), t.uv(b)], 1, vec![0.0, 0.0, 1.0, 1.0], true);
+        let points: Vec<_> = (0..5)
+            .map(|i| t.point(along(f64::from(i) / 4.0), if i == 2 { lift } else { 0.0 }))
+            .collect();
+        let bezier = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let peaked = Top::curve(&points, 4, bezier, false);
+        let counted = |early: Option<usize>, curve: &Curve| {
+            let before = t.k.work_counters.trim_bisection_pieces();
+            let limits = [f64::NEG_INFINITY, f64::INFINITY];
+            let bound = match early {
+                Some(pieces) => trim_same_parameter_gap_bound_early(
+                    &t.k, &t.surface, curve, &trim, [0.0, 1.0], 1e-15, limits, pieces,
+                ),
+                None => trim_same_parameter_gap_bound_within(
+                    &t.k, &t.surface, curve, &trim, [0.0, 1.0], 1e-15, limits, None,
+                ),
+            }
+            .unwrap()
+            .unwrap();
+            (bound, t.k.work_counters.trim_bisection_pieces() - before)
+        };
+        let peak = 0.375 * lift;
+        let (whole, whole_pieces) = counted(None, &peaked);
+        let (early, early_pieces) = counted(Some(FIRST_PIECES), &peaked);
+        assert!(
+            whole >= peak * (1.0 - 1e-12) && whole <= peak * (1.0 + 2.0 * CLOSE_RELATIVE),
+            "{whole:e} against {peak:e}"
+        );
+        let first = FIRST_PIECES as u64;
+        assert!(
+            whole_pieces > 2 * first,
+            "{whole_pieces} pieces: the whole bisection cuts past the first pieces"
+        );
+        assert!(
+            early_pieces % first == 0 && (first..=2 * first).contains(&early_pieces),
+            "{early_pieces} pieces: the first pieces of each bisection only"
+        );
+        let h = 1.0 / FIRST_PIECES as f64;
+        assert!(
+            early >= whole && early <= peak + h * h / 8.0 * 12.0 * lift,
+            "{early:e}: the whole bisection's {whole:e}, the peak {peak:e}"
+        );
+        let (near, near_pieces) = counted(Some(MAX_PIECES - 1), &peaked);
+        assert_eq!(near.to_bits(), early.to_bits(), "{near:e} against {early:e}");
+        assert_eq!(near_pieces, early_pieces, "stopped near the peak");
+
+        let straight = Top::curve(
+            &[t.point(a, 0.0), t.point(b, lift)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            false,
+        );
+        let (whole, whole_pieces) = counted(None, &straight);
+        let (early, _) = counted(Some(2 * FIRST_PIECES), &straight);
+        assert!(whole_pieces <= 2 * first, "{whole_pieces}: the pair closes within the count");
+        assert_eq!(early.to_bits(), whole.to_bits(), "{early:e} against {whole:e}");
     }
 
     /// A knot of multiplicity above the degree, where the trim or the curve may jump, on a

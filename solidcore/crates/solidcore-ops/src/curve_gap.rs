@@ -12,7 +12,7 @@ use solidcore::curve::from_parameters::{from_parameters, uv_trim_on_edge};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW};
-use solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+use solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_early;
 use solidcore::surface::face_surface::{face_surface, FaceSurface};
 use solidcore::surface::from_parameters::from_parameters as surface_from_parameters;
 use solidcore::SolidError;
@@ -150,12 +150,14 @@ impl GapFace {
     /// A proved upper bound on how far the image of `pcurve` on the face's surface lies from
     /// `curve` at each equal parameter of `interval`, `sup |C(t) - S(W(t))|`: the distance the
     /// kernel holds a trim to, within its edge's zone
-    /// ([`solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within`]), with the
+    /// ([`solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_early`]), with the
     /// curve and the pcurve made as the kernel makes a record edge's curve and its use's trim
     /// ([`solidcore::curve::from_parameters::from_parameters`],
-    /// [`solidcore::curve::from_parameters::uv_trim_on_edge`]). `floor`, `enough` and `over`
-    /// mean what they mean there: a bound at most `enough` may be any value up to it, and a gap
-    /// shown past `over` is `Some(f64::INFINITY)`. `None` where the kernel refuses the curve or
+    /// [`solidcore::curve::from_parameters::uv_trim_on_edge`]). `floor`, `enough`, `over` and
+    /// `pieces` mean what they mean there: a bound at most `enough` may be any value up to it, a
+    /// gap shown past `over` is `Some(f64::INFINITY)`, and past `pieces` pieces the bisection
+    /// stops tightening the bound and takes the one its pieces prove (`usize::MAX`: the whole
+    /// bisection). `None` where the kernel refuses the curve or
     /// the pcurve ([`SolidError::InvalidInput`]) or has no exact data to bound the pair from (a
     /// surface without an exact net there); `Some(f64::INFINITY)` where it has but does not
     /// enclose the gap.
@@ -172,6 +174,7 @@ impl GapFace {
         pcurve: &Curve2,
         floor: f64,
         [enough, over]: [f64; 2],
+        pieces: usize,
     ) -> Result<Option<f64>> {
         let mut budget = Budget::input();
         check_curve(curve, &mut budget).map_err(|_| Error::Argument)?;
@@ -240,7 +243,7 @@ impl GapFace {
                     x
                 }
             };
-            let bound = trim_same_parameter_gap_bound_within(
+            let bound = trim_same_parameter_gap_bound_early(
                 k,
                 &self.0.surface,
                 &edge.curve,
@@ -248,7 +251,7 @@ impl GapFace {
                 [edge.interval.min(), edge.interval.max()],
                 floor,
                 [shift(enough, false), shift(over, true)],
-                None,
+                pieces,
             )?;
             Ok(bound.map(|b| {
                 if slack > 0.0 {

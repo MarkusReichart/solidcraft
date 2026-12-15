@@ -165,6 +165,11 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
 
 /// Intervals an edge's curve is measured over against each face's surface it bounds.
 pub(crate) const EDGE_GAP_SAMPLES: usize = 16;
+/// Intervals an edge's gap is measured over for the body's note where its proved bound is past
+/// its tolerance and [`EDGE_GAP_SAMPLES`] are not (#17740): fine enough to find a gap between
+/// two samples (a helix's 15 degree arcs, 48 to an edge of two turns, each with its sag at its
+/// middle), and only for the edges the bound names.
+pub(crate) const NOTE_GAP_SAMPLES: usize = 1024;
 /// The least span of a face's parameter box along a direction of its surface that is not
 /// closed on itself, where its natural range has room ([`face_domain`]): 50 times the 2e-5 mm
 /// within which SMLib takes two of a surface's sides for one (#12757: a planar sliver face
@@ -189,6 +194,13 @@ pub(crate) const PROVED_GAP_FACTOR: f64 = 2.0;
 /// stop that far above the gap, so a raised tolerance may be up to 2 % of that allowance above
 /// twice the gap.
 pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
+/// The pieces a proof of an edge's pcurve gap makes before it stops and takes the best bound
+/// they prove ([`GapFace::same_parameter_gap`]'s `pieces`, #17740): the first pieces only. A gap
+/// just under the zone was cut until each piece's second term fit in the margin left, thousands
+/// of pieces for each arc of a turned part (import 5193: 34 arcs, 355 ms of a 460 ms read). A
+/// bound the stop leaves looser raises the tolerance to twice it, still a proved tolerance; the
+/// samples are not asked again, as they would miss the gap between them.
+pub(crate) const GAP_PROOF_PIECES: usize = 32;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
@@ -1100,7 +1112,9 @@ impl<'t> Assembly<'t> {
     /// [`pcurve::SURFACE_GAP_MARGIN`], as an edge off its face's surface is (solidcore#3388: a
     /// margin of 1.5 left the zone at 0.75 of the gap), or with [`EDGE_GAP_MARGIN`] where that
     /// margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap its tolerance did not cover is
-    /// named in the body's note.
+    /// named in the body's note, by a gap measured (at the samples, or at [`NOTE_GAP_SAMPLES`]
+    /// intervals where only the bound is past the tolerance): a proved bound stopped early
+    /// ([`GAP_PROOF_PIECES`]) may be well above the gap it covers.
     fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>]) -> R<()> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
         // The surface the record's face evaluates as (its spline, its NURBS form or its plane),
@@ -1134,25 +1148,32 @@ impl<'t> Assembly<'t> {
                 let held = tolerance.min(edge.pcurve_tolerance);
                 let asked = proving
                     .as_ref()
-                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, MAX_TOLERANCE / PROVED_GAP_FACTOR]));
+                    .map(|f| f.same_parameter_gap(curve, [t0, t1], c, GAP_PROOF_FLOOR * held, [0.5 * held, MAX_TOLERANCE / PROVED_GAP_FACTOR], GAP_PROOF_PIECES));
                 let proved = match asked {
                     Some(Ok(Some(bound))) if PROVED_GAP_FACTOR * bound <= MAX_TOLERANCE => Some(bound),
                     Some(Err(solidcore_ops::Error::Cancelled)) => return Err(solidcore_ops::Error::Cancelled.to_string()),
                     _ => None,
                 };
+                // The gap measured at `n` intervals: the tolerance where the kernel proves no
+                // bound, and what the note goes by.
+                let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
+                let measured = |n: usize| {
+                    let mut gap = 0.0f64;
+                    for k in 0..=n {
+                        let t = if k == n { t1 } else { t0 + (t1 - t0) * (k as f64 / n as f64) };
+                        // A point a pcurve or surface lacks is the record check's to name.
+                        let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
+                        if let Some(s) = on.point(q) {
+                            gap = gap.max(s.dist(p));
+                        }
+                    }
+                    gap
+                };
+                let sampled = measured(EDGE_GAP_SAMPLES);
                 let (gap, margin) = match proved {
                     Some(bound) => (bound, PROVED_GAP_FACTOR),
                     None => {
-                        let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
-                        let mut gap = 0.0f64;
-                        for k in 0..=EDGE_GAP_SAMPLES {
-                            let t = if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) };
-                            // A point a pcurve or surface lacks is the record check's to name.
-                            let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
-                            if let Some(s) = on.point(q) {
-                                gap = gap.max(s.dist(p));
-                            }
-                        }
+                        let gap = sampled;
                         let margin = if gap <= 0.5 * tolerance {
                             EDGE_GAP_MARGIN
                         } else if pcurve::SURFACE_GAP_MARGIN * gap <= MAX_TOLERANCE {
@@ -1165,8 +1186,13 @@ impl<'t> Assembly<'t> {
                     }
                 };
                 // The note names edges whose gap is past their tolerance, not ones raised only
-                // so the zone holds a gap the tolerance already covers.
-                let noted = self.raised_edges.contains(&e) || EDGE_GAP_MARGIN * gap > tolerance;
+                // so the zone holds a gap the tolerance already covers. It goes by a gap
+                // measured, as it says how far the edge lies off: a proved bound is at least the
+                // gap, and one stopped early (`GAP_PROOF_PIECES`) may be well above it. Where the
+                // bound is past the tolerance and the samples are not, the gap is measured at
+                // [`NOTE_GAP_SAMPLES`] intervals, which find a gap the samples step over.
+                let past = |gap: f64| EDGE_GAP_MARGIN * gap > tolerance;
+                let noted = self.raised_edges.contains(&e) || past(sampled) || (past(gap) && past(measured(NOTE_GAP_SAMPLES)));
                 self.cover_edge(e, gap, margin)?;
                 if !noted {
                     self.raised_edges.remove(&e);

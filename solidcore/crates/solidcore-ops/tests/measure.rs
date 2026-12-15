@@ -1894,7 +1894,7 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
         points: vec![[0.0, 0.0], middle, [2.0, 2.0]],
     };
     let gap =
-        |pc: &Curve2, over: f64| face.same_parameter_gap(&line, [0.0, 1.0], pc, 1e-9, [0.0, over]);
+        |pc: &Curve2, over: f64| face.same_parameter_gap(&line, [0.0, 1.0], pc, 1e-9, [0.0, over], usize::MAX);
     let exact = gap(&pcurve([1.0, 1.0]), f64::INFINITY).unwrap().unwrap();
     // (no gap: what the bound carries is the enclosure's slack, the rounding it counts, far below
     // the micrometre a file's tolerance starts at)
@@ -1931,12 +1931,12 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
         Some(Error::Argument)
     );
     assert_eq!(
-        face.same_parameter_gap(&line, [1.0, 0.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+        face.same_parameter_gap(&line, [1.0, 0.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0], usize::MAX)
             .err(),
         Some(Error::Argument)
     );
     assert_eq!(
-        face.same_parameter_gap(&line, [0.0, 1.0], &pcurve([1.0, 1.0]), -1.0, [0.0, 1.0])
+        face.same_parameter_gap(&line, [0.0, 1.0], &pcurve([1.0, 1.0]), -1.0, [0.0, 1.0], usize::MAX)
             .err(),
         Some(Error::Argument)
     );
@@ -1946,7 +1946,8 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
             [0.0, 1.0],
             &pcurve([1.0, 1.0]),
             1e-9,
-            [f64::NAN, 1.0]
+            [f64::NAN, 1.0],
+            usize::MAX
         )
         .err(),
         Some(Error::Argument)
@@ -1956,7 +1957,7 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
         points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
     };
     assert_eq!(
-        face.same_parameter_gap(&no_curve, [0.0, 1.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+        face.same_parameter_gap(&no_curve, [0.0, 1.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0], usize::MAX)
             .err(),
         Some(Error::Argument)
     );
@@ -1993,7 +1994,7 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
     };
     let far_gap = |pc: &Curve2| {
         far_face
-            .same_parameter_gap(&far_line, [0.0, 1.0], pc, 1e-9, [0.0, f64::INFINITY])
+            .same_parameter_gap(&far_line, [0.0, 1.0], pc, 1e-9, [0.0, f64::INFINITY], usize::MAX)
             .unwrap()
             .unwrap()
     };
@@ -2054,7 +2055,7 @@ fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
             .unwrap()
             .unwrap();
         let bound = face
-            .same_parameter_gap(&rim, [0.0, 1.0], &row, 1e-9, [5e-8, f64::INFINITY])
+            .same_parameter_gap(&rim, [0.0, 1.0], &row, 1e-9, [5e-8, f64::INFINITY], usize::MAX)
             .unwrap()
             .unwrap();
         assert!(bound <= 5e-8, "the rim on its row (r = {r}): {bound}");
@@ -2071,7 +2072,7 @@ fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
             points: vec![[0.0, 0.0], [0.0, 1.0]],
         };
         let bound = face
-            .same_parameter_gap(&seam, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
+            .same_parameter_gap(&seam, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY], usize::MAX)
             .unwrap()
             .unwrap();
         assert!(bound <= 5e-8, "the seam on its column (r = {r}): {bound}");
@@ -2081,7 +2082,7 @@ fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
             end: [r + 1.0, 0.0, h],
         };
         let bound = face
-            .same_parameter_gap(&off, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
+            .same_parameter_gap(&off, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY], usize::MAX)
             .unwrap()
             .unwrap();
         assert!(
