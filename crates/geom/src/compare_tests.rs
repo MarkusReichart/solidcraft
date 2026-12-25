@@ -210,6 +210,27 @@ fn deviating_samples_past_the_most_kept_stand_for_those_dropped() {
     assert_eq!((all.every, all.part.off.len()), (1, 900));
 }
 
+/// A patch that deviates is one region however few of its samples are kept: a 10 mm square 3 from
+/// the other body, sampled every 0.25 mm (1600 samples of 0.0625 mm², all exact in binary), with
+/// room for 100. Its area stays the 100 mm² of all of them.
+#[test]
+fn a_patch_with_more_samples_than_are_kept_is_one_region() {
+    let o = CompareOptions::default();
+    let samples: Vec<Sample> = (0..1600)
+        .map(|i| {
+            let point = Vec3::new((f64::from(i / 40) + 0.5) * 0.25, (f64::from(i % 40) + 0.5) * 0.25, 0.0);
+            Sample { point, area: 0.0625, face: 7, distance: 3.0, inside: Some(false) }
+        })
+        .collect();
+    let mut some = Taken { most: 100, ..Taken::new(&o) };
+    samples.chunks(77).for_each(|part| some.add(part));
+    assert!(some.part.off.len() <= 100, "{}", some.part.off.len());
+    let c = compare_samples(some, Taken::new(&o), 0.25, &o, &serial, &|| false, &|_, _, _| None).unwrap();
+    assert_eq!((c.regions.len(), c.unlisted, c.unplaced), (1, 0, 0), "{:?}", c.regions);
+    let r = &c.regions[0];
+    assert_eq!((r.area_a, r.max_deviation, r.faces_a.as_slice()), (100.0, 3.0, &[(7, 100.0)][..]));
+}
+
 /// A mesh's samples come in parts of the size asked for, the last one shorter, and are the same
 /// in any: a 10 mm cube at 1 mm.
 #[test]
