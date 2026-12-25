@@ -144,6 +144,9 @@ pub struct Comparison {
     pub unplaced: usize,
     /// The sample spacing used (mm).
     pub spacing: f64,
+    /// The size of the cells the regions were found in (mm): the regions' surfaces are known to
+    /// about it, and those nearer to each other are one region.
+    pub cell: f64,
     /// The sampled area of each face of `a` and of `b`, by `tri_face` id (mm²).
     pub face_area: [HashMap<u32, f64>; 2],
 }
@@ -693,6 +696,18 @@ fn union(parent: &mut [usize], a: usize, b: usize) -> bool {
     true
 }
 
+/// The size of the cells regions are found in, for samples `h` apart: samples on one surface are
+/// at most `h` apart, and the two surfaces at a region's rim come within the tolerance of each
+/// other, so cells of that size keep a region together.
+fn cell_size(h: f64, tol: f64) -> f64 {
+    h.max(3.0 * tol).max(1e-6)
+}
+
+/// The cell of a grid of `cell` that `p` lies in.
+fn cell_of(p: Vec3, cell: f64) -> (i64, i64, i64) {
+    ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64)
+}
+
 /// Groups of samples (indices into `pts`), one side each: samples in the same or neighbouring
 /// cells of a grid of `cell` join, and so do groups of one side whose boxes, grown by `cell`,
 /// overlap (so that no two regions measure the same material).
@@ -700,14 +715,13 @@ fn clusters(pts: &[Pt], cell: f64, stop: Option<Stop>) -> Option<Vec<Vec<usize>>
     if stopped(stop) {
         return None;
     }
-    let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
     let mut cells: HashMap<(bool, i64, i64, i64), usize> = HashMap::new();
     let mut of_point = Vec::with_capacity(pts.len());
     for (i, pt) in pts.iter().enumerate() {
         if i & 1023 == 0 && stopped(stop) {
             return None;
         }
-        let (x, y, z) = key(pt.off.p);
+        let (x, y, z) = cell_of(pt.off.p, cell);
         let next = cells.len();
         of_point.push(*cells.entry((pt.side == Side::OnlyInA, x, y, z)).or_insert(next));
     }
@@ -1034,11 +1048,9 @@ fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Optio
     let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
     let mut pts = sided(pa.off, b, true, each, stop)?;
     pts.extend(sided(pb.off, a, false, each, stop)?);
-    // Samples on one surface are at most `h` apart, and the two surfaces at a region's rim come
-    // within the tolerance of each other: cells of that size keep a region together.
-    let cell = h.max(3.0 * tol).max(1e-6);
+    let cell = cell_size(h, tol);
     let (regions, unlisted) = regions_of(&pts, cell, o, each, stop, &|bx, side| region_volume([&ta, &tb], bx, side, o.max_lines, stop))?;
-    Some(Comparison { a_to_b, b_to_a, regions, unlisted, unplaced: 0, spacing: h, face_area })
+    Some(Comparison { a_to_b, b_to_a, regions, unlisted, unplaced: 0, spacing: h, cell, face_area })
 }
 
 /// The regions the deviating samples `pts` make (clustered in cells of `cell`), largest first,
@@ -1187,41 +1199,59 @@ pub fn mesh_samples(mesh: &Mesh, spacing: f64, about: usize, stop: Stop, take: &
 
 /// The samples of one body for [`compare_samples`], taken in parts ([`Taken::add`]): the sums over
 /// all of them, and those that lie further than the tolerance from the other body. The others are
-/// not kept, and of the deviating ones about [`MAX_OFF`] at most: beyond it every second is
-/// dropped, those left standing for them, as often as it takes.
+/// not kept, and of the deviating ones about [`MAX_OFF`] at most: beyond it those in one cell of
+/// the grid the regions are found in become one ([`Taken::gather`]).
 pub struct Taken {
     tol: f64,
     part: Part,
     /// The deviating samples kept, at most.
     most: usize,
-    /// Of the deviating samples every `every`th is kept, `turn` of them met so far.
-    every: usize,
-    turn: usize,
+    /// The size of the cells the regions are to be found in (mm).
+    cell: f64,
 }
 
 impl Taken {
-    /// None yet, to be compared with `o`'s tolerance.
-    pub fn new(o: &CompareOptions) -> Taken {
-        Taken { tol: tolerance_of(o), part: Part::default(), most: MAX_OFF, every: 1, turn: 0 }
+    /// None yet, of samples about `spacing` apart, to be compared with `o`'s tolerance.
+    pub fn new(o: &CompareOptions, spacing: f64) -> Taken {
+        let tol = tolerance_of(o);
+        Taken { tol, part: Part::default(), most: MAX_OFF, cell: cell_size(spacing, tol) }
     }
 
     /// Takes `samples`, the next of the body's, their distances measured.
     pub fn add(&mut self, samples: &[Sample]) {
         for s in samples {
-            let Some(off) = self.part.count(*s, self.tol) else { continue };
-            if self.turn.is_multiple_of(self.every) {
-                self.part.off.push(Off { w: off.w * self.every as f64, ..off });
-            }
-            self.turn += 1;
+            let off = self.part.count(*s, self.tol);
+            self.part.off.extend(off);
             if self.part.off.len() > self.most {
-                let mut at = 0usize;
-                self.part.off.retain_mut(|o| {
-                    o.w *= 2.0;
-                    at += 1;
-                    at % 2 == 1
-                });
-                self.every *= 2;
+                self.gather();
             }
+        }
+    }
+
+    /// Makes one of the deviating samples of a face that lie in one cell (and on one side of the
+    /// other body, where that is known): the furthest, standing for the area of all. The cells
+    /// double in size until half the room is free. A surface's samples lie in neighbouring cells
+    /// before and after, so it stays one region, where a share of them picked by turns lies in
+    /// cells of their own.
+    fn gather(&mut self) {
+        /// Doublings at most: past any model's size.
+        const DOUBLINGS: usize = 40;
+        for _ in 0..DOUBLINGS {
+            let cell = self.cell;
+            let place = |o: &Off| (cell_of(o.p, cell), o.face, o.inside);
+            let off = &mut self.part.off;
+            off.sort_unstable_by(|x, y| place(x).cmp(&place(y)).then(y.d.total_cmp(&x.d)));
+            off.dedup_by(|next, kept| {
+                let one = place(next) == place(kept);
+                if one {
+                    kept.w += next.w;
+                }
+                one
+            });
+            if off.len() <= self.most / 2 {
+                return;
+            }
+            self.cell *= 2.0;
         }
     }
 
@@ -1252,7 +1282,7 @@ pub type Inside<'a> = &'a (dyn Fn(bool, &[Vec3], &[f64]) -> Option<Vec<Option<bo
 /// caller measures them, exactly or with [`line_volume`]. `None` once `stop` fires or `inside`
 /// gives none.
 pub fn compare_samples(a: Taken, b: Taken, spacing: f64, o: &CompareOptions, each: Each, stop: Stop, inside: Inside) -> Option<Comparison> {
-    let tol = tolerance_of(o);
+    let cell = a.cell.max(b.cell);
     let (mut pa, mut pb) = (a.part, b.part);
     let (a_to_b, b_to_a) = (deviation(&pa), deviation(&pb));
     let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
@@ -1274,9 +1304,8 @@ pub fn compare_samples(a: Taken, b: Taken, spacing: f64, o: &CompareOptions, eac
         );
     }
     let h = if spacing.is_finite() && spacing > 0.0 { spacing } else { o.spacing };
-    let cell = h.max(3.0 * tol).max(1e-6);
     let (regions, unlisted) = regions_of(&pts, cell, o, each, Some(stop), &|_, _| VolumeResult::Skipped)?;
-    Some(Comparison { a_to_b, b_to_a, regions, unlisted, unplaced, spacing: h, face_area })
+    Some(Comparison { a_to_b, b_to_a, regions, unlisted, unplaced, spacing: h, cell, face_area })
 }
 
 #[cfg(test)]

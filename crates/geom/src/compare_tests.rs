@@ -187,27 +187,20 @@ fn a_line_enters_a_mesh_on_one_side_and_leaves_on_the_other() {
     assert!(tree.crossings(Vec3::new(0.0, 5.0, 7.0), 2).is_empty());
 }
 
-/// Only the deviating samples are kept, and of many of those every second, fourth, ... standing
-/// for the ones dropped: 1000 samples of 0.5 mm² each, 900 of them 3 from the other body, taken
-/// 77 at a time with room for 100. 900 fit at every 16th (57 of them; every 8th are 113), each
-/// standing for 8 mm²; the sums stay those of all the samples.
+/// Only the deviating samples are kept; the sums are those of all: 1000 samples of 0.5 mm² each,
+/// 900 of them 3 from the other body, taken 77 at a time.
 #[test]
-fn deviating_samples_past_the_most_kept_stand_for_those_dropped() {
+fn only_deviating_samples_are_kept() {
     let samples: Vec<Sample> = (0..1000)
         .map(|i| {
             let distance = if i % 10 == 0 { 0.0 } else { 3.0 };
             Sample { point: Vec3::new(f64::from(i), 0.0, 0.0), area: 0.5, face: 7, distance, inside: Some(false) }
         })
         .collect();
-    let mut some = Taken { most: 100, ..Taken::new(&CompareOptions::default()) };
-    samples.chunks(77).for_each(|part| some.add(part));
-    assert_eq!((some.points(), some.every, some.part.off.len()), (1000, 16, 57));
-    assert!(some.part.off.iter().all(|o| o.w == 8.0 && o.d == 3.0));
-    assert_eq!((some.part.beyond, some.part.weight, some.part.sum, some.part.max), (450.0, 500.0, 1350.0, 3.0));
-    // With room for all, all are kept.
-    let mut all = Taken::new(&CompareOptions::default());
-    all.add(&samples);
-    assert_eq!((all.every, all.part.off.len()), (1, 900));
+    let mut taken = Taken::new(&CompareOptions::default(), 0.5);
+    samples.chunks(77).for_each(|part| taken.add(part));
+    assert_eq!((taken.points(), taken.part.off.len()), (1000, 900));
+    assert_eq!((taken.part.beyond, taken.part.weight, taken.part.sum, taken.part.max), (450.0, 500.0, 1350.0, 3.0));
 }
 
 /// A patch that deviates is one region however few of its samples are kept: a 10 mm square 3 from
@@ -222,11 +215,14 @@ fn a_patch_with_more_samples_than_are_kept_is_one_region() {
             Sample { point, area: 0.0625, face: 7, distance: 3.0, inside: Some(false) }
         })
         .collect();
-    let mut some = Taken { most: 100, ..Taken::new(&o) };
+    let mut some = Taken { most: 100, ..Taken::new(&o, 0.25) };
     samples.chunks(77).for_each(|part| some.add(part));
     assert!(some.part.off.len() <= 100, "{}", some.part.off.len());
-    let c = compare_samples(some, Taken::new(&o), 0.25, &o, &serial, &|| false, &|_, _, _| None).unwrap();
+    let c = compare_samples(some, Taken::new(&o, 0.25), 0.25, &o, &serial, &|| false, &|_, _, _| None).unwrap();
     assert_eq!((c.regions.len(), c.unlisted, c.unplaced), (1, 0, 0), "{:?}", c.regions);
+    // 0.25 mm cells hold one sample each, 0.5 mm ones four, 1 mm ones 16: 100 cells, in the room
+    // for 100 but more than half of it, so the last ones are 2 mm.
+    assert_eq!(c.cell, 2.0);
     let r = &c.regions[0];
     assert_eq!((r.area_a, r.max_deviation, r.faces_a.as_slice()), (100.0, 3.0, &[(7, 100.0)][..]));
 }
@@ -294,7 +290,7 @@ fn compare_samples_find_the_material_only_one_body_has() {
     let inside = |from_a: bool, at: &[Vec3], _: &[f64]| Some(vec![Some(!from_a); at.len()]);
     // Taken in parts that end anywhere, as the caller hands them over.
     let taken = |samples: &[Sample]| {
-        let mut out = Taken::new(&CompareOptions::default());
+        let mut out = Taken::new(&CompareOptions::default(), 0.25);
         samples.chunks(77).for_each(|part| out.add(part));
         out
     };

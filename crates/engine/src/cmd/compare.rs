@@ -309,7 +309,7 @@ impl Surface<'_> {
     /// on it and taken, with how many points were read and what it was read without. `None` once
     /// cancelled.
     fn against(&self, to: &Surface<'_>, spacing: f64, max: usize, o: &CompareOptions) -> Result<Option<(compare::Taken, usize, Gaps)>> {
-        let (mut taken, mut read) = (compare::Taken::new(o), 0);
+        let (mut taken, mut read) = (compare::Taken::new(o, spacing), 0);
         let unread = self.samples(spacing, max, &mut |mut part| {
             read += part.len();
             let at: Vec<Vec3> = part.iter().map(|s| s.point).collect();
@@ -900,7 +900,6 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // A region whose cut fails is measured along lines through it instead: on two mesh bodies as
     // the comparison found it, else from where the lines cross a B-rep's exact faces and a mesh
     // body's own triangles.
-    let cell = c.spacing.max(3.0 * tolerance).max(1e-6);
     let lowest = c.regions.iter().fold(Aabb3::EMPTY, |bx, r| bx.union(&r.bbox));
     let sampled = |r: &compare::Region| -> Option<Measured> {
         if surfaces.iter().all(|s| s.mesh_body.is_some()) {
@@ -908,7 +907,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
                 .then_some(Measured { volume: r.volume, center: r.center, bbox: r.bbox, lines: None });
         }
         let reach = [ba, bb].iter().filter_map(|b| b.body.exact_bounds().ok()).fold(lowest, |bx, b| bx.union(&b));
-        let lines = compare::line_volume(&r.bbox.inflated(cell), r.side, SAMPLED_LINES, &caller_cancelled, &|at, axis| {
+        let lines = compare::line_volume(&r.bbox.inflated(c.cell), r.side, SAMPLED_LINES, &caller_cancelled, &|at, axis| {
             let below = match axis {
                 0 => reach.min.x,
                 1 => reach.min.y,
