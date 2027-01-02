@@ -27003,7 +27003,7 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(i, r)| (r.edge.0, f.edge_names.get(i).map(String::as_str))).collect();
     let frame = crate::hole_reference::reference_frame(st, at, dir, &edges, false)?;
-    let centre = frame.place(at, &distances)?;
+    let centre = frame.place(frame.start(at, references.iter().any(|r| r.centred))?, &distances)?;
     if on_face && !crate::hole_reference::on_reference_face(st, &frame, centre) {
         return Err(DocError::Invalid("the reference distances put the hole's centre off its face".into()));
     }
@@ -36369,6 +36369,11 @@ fn frame_to_frame(p0: Vec3, r0: &crate::Mat, pk: Vec3, rk: &crate::Mat) -> crate
 /// `apply_traced` picks a cut's targets).
 fn hole_targets<'a>(st: &'a ModelState, f: &Feature) -> Vec<&'a ModelBody> {
     st.bodies.iter().filter(|b| is_hole_target(st, f, b)).collect()
+}
+
+/// The names of the bodies hole `f` cuts ([`hole_targets`]): those its saved position can lie on.
+pub fn hole_target_names(st: &ModelState, f: &Feature) -> Vec<String> {
+    hole_targets(st, f).into_iter().map(|b| b.name.clone()).collect()
 }
 
 /// The names of the bodies a hole's cut takes material from, read as the cut reads them
