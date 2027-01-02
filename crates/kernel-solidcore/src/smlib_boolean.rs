@@ -730,6 +730,7 @@ mod smlib {
                     if op == BoolOp::Union
                         && (ka.is_none() || kb.is_none())
                         && (err.is_no_solid()
+                            || matches!(err, solidcraft_smlib::Error::SolidLeaks { .. })
                             || matches!(
                                 err,
                                 solidcraft_smlib::Error::Solidcore(msg)
