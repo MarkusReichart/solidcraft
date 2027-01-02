@@ -11340,3 +11340,40 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
         }
     }
 }
+
+/// #42824: a block with the same footprint as the one below it sinks 0.000039 mm into
+/// it at the pivot and tilts by 0.0000205 degrees. Either block can be the Join target.
+#[test]
+fn a_slightly_tilted_block_joins_in_both_target_orders() {
+    let length = 51.701_525_616_014_635;
+    let width = 1125.351_840_913_247_5;
+    let pivot_height = 484.728_730_952_189_9;
+    // The issue's hand calculation adds the two boxes, subtracts their overlap and
+    // subtracts the through bore. The tolerance allows for the 0.000355 mm³ slit
+    // between the blocks that the join can close within its geometric tolerance.
+    let expected_volume = 37_285_250.039_8;
+
+    for (target, tool) in [("A", "B"), ("B", "A")] {
+        let script = json!({"commands": [
+            {"command": "solid.box", "params": {"corner": [0, 0, 0], "length": length, "width": width, "height": 484.728_770_003_049_5, "body_name": "A", "operation": "new"}},
+            {"command": "solid.box", "params": {"corner": [0, 0, pivot_height], "length": length, "width": width, "height": 156.733_481_028_396_4, "body_name": "B", "operation": "new"}},
+            {"command": "solid.move", "params": {"bodies": ["B"], "origin": [38.090_992_222_732_63, 124.057_750_431_663_88, pivot_height], "axis": [-0.940_419_670_476_980_3, -0.340_015_945_773_088_36, 0], "angle": 2.054_319_220_056_708_3e-5}},
+            {"command": "solid.move", "params": {"bodies": ["A", "B"], "origin": [0, 0, 0], "axis": [0.578_282_085_130_285_9, 0.140_314_888_608_969_3, -0.459_715_800_458_477_15], "angle": 173.725_689_765_625_08}},
+            {"command": "solid.move", "params": {"bodies": ["A", "B"], "translate": [-145.997_883_444_762_12, 588.539_398_949_341_4, 0]}},
+            {"command": "solid.combine", "params": {"target": target, "tools": [tool], "operation": "join"}},
+            {"command": "solid.hole", "params": {"position": [-716.005_041_095_392_7, 354.932_451_573_203_25, -184.659_552_950_492_07], "diameter": 8.518_310_743_769_241}}
+        ]});
+        let mut session = crate::session();
+        session.set_keep_step_evaluations(false);
+        session.run_script(&script).unwrap_or_else(|error| panic!("target {target}: {error}"));
+
+        let state = session.model.state();
+        assert_eq!(state.bodies.len(), 1, "target {target}");
+        let body = &state.body(target).unwrap().body;
+        let issues = body.validity();
+        assert!(issues.is_empty(), "target {target}: {issues:?}");
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert_eq!((measured.faces, measured.edges, measured.vertices, measured.shells), (11, 24, 15, 1), "target {target}");
+        assert!((measured.volume - expected_volume).abs() <= 0.001, "target {target}: {} mm³, expected {expected_volume}", measured.volume);
+    }
+}
