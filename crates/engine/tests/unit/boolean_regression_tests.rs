@@ -11346,7 +11346,7 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
 #[test]
 fn a_slightly_tilted_block_joins_in_both_target_orders() {
     let length = 51.701_525_616_014_635;
-    let width = 1125.351_840_913_247_5;
+    let width = 1_125.351_840_913_247_5;
     let pivot_height = 484.728_730_952_189_9;
     // The issue's hand calculation adds the two boxes, subtracts their overlap and
     // subtracts the through bore. The tolerance allows for the 0.000355 mm³ slit
